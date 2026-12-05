@@ -23,14 +23,14 @@ M.defaults = {
 }
 
 local DIR = os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") .. "/.local/state")
--- Annotate mode is per session: it's "on" while that session's flag file
--- exists. The watcher polls it and exits once it's gone, so there's no pane
--- or PID to track.
-local function flag_for(session_id)
-  return DIR .. "/rex-annotate." .. session_id:gsub("[^%w-]", "-") .. ".on"
+-- Annotate mode is per tab: it's "on" while that tab's flag file exists.
+-- The watcher polls it and exits once it's gone, so there's no pane or PID
+-- to track.
+local function flag_for(window_id)
+  return DIR .. "/rex-annotate." .. window_id:gsub("[^%w-]", "-") .. ".on"
 end
--- The clipboard can't tell which session a Cmd+C came from, so only one
--- watcher reads it: the one turned on last. Its token is kept here.
+-- The clipboard can't tell where a Cmd+C came from, so only one watcher
+-- reads it: the one turned on last. Its token is kept here.
 local CLIP_OWNER = DIR .. "/rex-annotate.clipboard"
 
 -- pbpaste turns non-ASCII into "?" without a UTF-8 locale, and the server
@@ -45,20 +45,33 @@ local function exists(path)
   return false
 end
 
--- Annotate mode has no pane, so the session label shows it instead.
-local BADGE = "✎ ANNOTATE · "
-local function set_badge(session_id, on)
-  local r = rex.call("session.view", { session_id = session_id })
-  local label = (r and r.label) or ""
-  if label:sub(1, #BADGE) == BADGE then label = label:sub(#BADGE + 1) end
-  if on then label = BADGE .. label end
-  rex.call("session.set_label", { session_id = session_id, label = label })
+local function window_of(view, block_id)
+  for _, w in ipairs(view and view.windows or {}) do
+    for _, layer in ipairs(w.layers or {}) do
+      for _, b in ipairs(layer.blocks or {}) do
+        if b.block_id == block_id then return w end
+      end
+    end
+  end
+end
+
+-- Annotate mode has no pane, so the tab's label shows it instead.
+local BADGE = "✎ ANNOTATE"
+local PREFIX = BADGE .. " · " -- # counts bytes: "✎" and "·" are multi-byte
+local function set_badge(session_id, w, on)
+  local name = w.label or ""
+  if name == BADGE then name = "" -- was unnamed
+  elseif name:sub(1, #PREFIX) == PREFIX then name = name:sub(#PREFIX + 1) end
+  if name:match("^Window %x+$") then name = "" end -- Rex's default name
+  if on then name = name == "" and BADGE or PREFIX .. name end
+  -- "" restores the default name
+  rex.call("session.set_window_label", { session_id = session_id, window_id = w.window_id, label = name })
 end
 
 -- Background watcher: listens for selections in the session and hands each
 -- one, with the pane it came from, to annotate_add.
 local WATCHER = [==[
-local FLAG, TOKEN, SESSION, REX, CLIP_OWNER, PBPASTE = %q, %q, %q, %q, %q, { %q, %q, %q }
+local FLAG, TOKEN, SESSION, WINDOW, REX, CLIP_OWNER, PBPASTE = %q, %q, %q, %q, %q, %q, { %q, %q, %q }
 local T = "com.superlogical.terminal"
 -- alive only while the flag holds our token: a quick off/on replaces it,
 -- so an older watcher exits instead of doubling every prompt
@@ -70,7 +83,25 @@ local function alive()
   return t == TOKEN
 end
 rex.session.attach{ session_id = SESSION }
+-- this tab, or nil once it's closed
+local function tab()
+  local v = rex.call("session.view", { session_id = SESSION })
+  for _, w in ipairs(v and v.windows or {}) do
+    if w.window_id == WINDOW then return w, v end
+  end
+end
+local function in_tab(block_id)
+  for _, layer in ipairs((tab() or {}).layers or {}) do
+    for _, b in ipairs(layer.blocks or {}) do
+      if b.block_id == block_id then return true end
+    end
+  end
+  return false
+end
 rex.every(0.5, function() if not alive() then rex.stop(0) end end)
+rex.every(2, function()
+  if not tab() then os.remove(FLAG) rex.stop(0) end -- the tab was closed
+end)
 -- Two ways a selection reaches us, and one copy can arrive by both:
 --   * events: Copy on Selection (selection_copied) and OSC 52 from TUIs
 --     (clipboard_written) — they name the pane;
@@ -95,7 +126,7 @@ local function on_copy(method)
       local r = rex.block.call(T, method, { session_id = ctx.session_id, block_id = ctx.block_id, id = ev.id, max_bytes = 983040 })
       text = r and r.data
     end
-    handle(text, ctx.session_id, ctx.block_id)
+    if in_tab(ctx.block_id) then handle(text, ctx.session_id, ctx.block_id) end
   end
 end
 rex.on("terminal.selection_copied", on_copy("blob_read"))
@@ -110,11 +141,10 @@ local function rex_in_front()
   local r = rex.exec({ "/bin/sh", "-c", "lsappinfo info -only name \"$(lsappinfo front)\"" })
   return r and r.ok and r.stdout:find('"Rex"', 1, true) ~= nil
 end
+-- Cmd+C counts only while this tab is the one showing in its session
 local function focused_block()
-  local v = rex.call("session.view", { session_id = SESSION })
-  for _, w in ipairs(v and v.windows or {}) do
-    if w.window_id == v.active_window_id then return w.focused_block_id end
-  end
+  local w, v = tab()
+  if w and v.active_window_id == WINDOW then return w.focused_block_id end
 end
 local function owns_clipboard()
   local f = io.open(CLIP_OWNER)
@@ -221,13 +251,15 @@ function M.setup(opts)
   rex.action{
     name = "annotate_mode",
     title = "Annotate: Toggle Annotate Mode",
-    description = "While on, every mouse selection asks for a note and pastes it into that pane.",
+    description = "While on, every selection in this tab asks for a note and types it into that pane.",
     category = "Annotate",
     run = function(ctx)
-      local flag = flag_for(ctx.session_id)
+      local w = window_of(rex.call("session.view", { session_id = ctx.session_id }), ctx.block_id)
+      if not w then error("annotate: can't find the tab of " .. tostring(ctx.block_id)) end
+      local flag = flag_for(w.window_id)
       if exists(flag) then
         os.remove(flag) -- the watcher notices within 0.5s and exits
-        set_badge(ctx.session_id, false)
+        set_badge(ctx.session_id, w, false)
         return { mode = "off" }
       end
       rex.exec({ "mkdir", "-p", DIR })
@@ -237,9 +269,9 @@ function M.setup(opts)
         f:write(token)
         f:close()
       end
-      set_badge(ctx.session_id, true)
+      set_badge(ctx.session_id, w, true)
       local bin = rex_bin(opts.rex)
-      local watcher = WATCHER:format(flag, token, ctx.session_id, bin, CLIP_OWNER, PBPASTE[1], PBPASTE[2], PBPASTE[3])
+      local watcher = WATCHER:format(flag, token, ctx.session_id, w.window_id, bin, CLIP_OWNER, PBPASTE[1], PBPASTE[2], PBPASTE[3])
       assert(rex.exec.start({ bin, "do", "--all", "-e", watcher }, { detach = true }))
       return { mode = "on" }
     end,

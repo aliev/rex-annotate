@@ -38,11 +38,11 @@ rex config reload
 
 ## Use
 
-1. Press `cmd+shift+a`. The mode is on for the current session: its label gets a `✎ ANNOTATE ·` prefix. Each session turns it on and off on its own.
+1. Press `cmd+shift+a`. The mode is on for the current tab, which is labelled `✎ ANNOTATE` (its own name follows, if it has one). Each tab turns it on and off on its own; selections in other tabs are ignored.
 2. Select text in a pane and either let go of the mouse (with **Copy on Selection** on, in Rex Settings → Terminal → Selection) or press `cmd+c`.
 3. A note field opens in the command palette. Type the note and press Enter. `Esc` or an empty note cancels.
 4. The quote and the note are typed into that pane's input, where you can still edit them.
-5. Press `cmd+shift+a` in the same session to turn the mode off.
+5. Press `cmd+shift+a` in the same tab to turn the mode off. Closing the tab turns it off too.
 
 The text is typed, not pasted, so Claude Code shows it in full instead of collapsing it into a `[Pasted text #1 +4 lines]` chip, and you can review and edit every annotation before sending. Newlines are typed as Option+Enter (`ESC` `CR`), which Claude Code treats as a new line rather than send.
 
@@ -62,7 +62,7 @@ require("annotate").setup{
 
 ## How it works
 
-Config actions can't hear Rex events, so annotate mode starts a small `rex do` watcher in the background, one per session. It ends when the mode is turned off: the mode is on while that session's `$XDG_STATE_HOME/rex-annotate.<session>.on` (default `~/.local/state`) holds the watcher's token.
+Config actions can't hear Rex events, so annotate mode starts a small `rex do` watcher in the background, one per tab. It ends when the mode is turned off or the tab is closed: the mode is on while that tab's `$XDG_STATE_HOME/rex-annotate.<window>.on` (default `~/.local/state`) holds the watcher's token.
 
 A selection reaches the watcher in one of two ways:
 
@@ -78,7 +78,7 @@ The same text arriving both ways within a few seconds opens the prompt once.
 - The prompt opens in the command palette, not next to the selection.
 - Annotated text isn't highlighted in the terminal. Rex has no API for that.
 - Copying the same text twice within 3 seconds opens the prompt once.
-- `cmd+c` is seen through the clipboard, and Rex doesn't tell which session is on screen. So it always goes to the focused pane of the session where the mode was turned on last, even if you copied in another one. With the mode on in a single session, and with Copy on Selection (whose events name the pane), this doesn't come up.
+- `cmd+c` is seen through the clipboard, which doesn't say where the copy came from. Only the tab where the mode was turned on last reacts to it, and only while that tab is the active one in its session. Copy on Selection has no such limit: its events name the pane.
 - Typed input is meant for agent prompts. In a shell, Option+Enter may run the line instead of adding one: use `input = "paste"` there.
 
 ## License
