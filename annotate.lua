@@ -23,9 +23,15 @@ M.defaults = {
 }
 
 local DIR = os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") .. "/.local/state")
--- Annotate mode is "on" while this file exists. The watcher polls it and
--- exits once it's gone, so there's no pane or PID to track.
-local FLAG = DIR .. "/rex-annotate.on"
+-- Annotate mode is per session: it's "on" while that session's flag file
+-- exists. The watcher polls it and exits once it's gone, so there's no pane
+-- or PID to track.
+local function flag_for(session_id)
+  return DIR .. "/rex-annotate." .. session_id:gsub("[^%w-]", "-") .. ".on"
+end
+-- The clipboard can't tell which session a Cmd+C came from, so only one
+-- watcher reads it: the one turned on last. Its token is kept here.
+local CLIP_OWNER = DIR .. "/rex-annotate.clipboard"
 
 -- pbpaste turns non-ASCII into "?" without a UTF-8 locale, and the server
 -- (which runs this) starts with none.
@@ -52,7 +58,7 @@ end
 -- Background watcher: listens for selections in the session and hands each
 -- one, with the pane it came from, to annotate_add.
 local WATCHER = [==[
-local FLAG, TOKEN, SESSION, REX, PBPASTE = %q, %q, %q, %q, { %q, %q, %q }
+local FLAG, TOKEN, SESSION, REX, CLIP_OWNER, PBPASTE = %q, %q, %q, %q, %q, { %q, %q, %q }
 local T = "com.superlogical.terminal"
 -- alive only while the flag holds our token: a quick off/on replaces it,
 -- so an older watcher exits instead of doubling every prompt
@@ -110,10 +116,17 @@ local function focused_block()
     if w.window_id == v.active_window_id then return w.focused_block_id end
   end
 end
+local function owns_clipboard()
+  local f = io.open(CLIP_OWNER)
+  if not f then return false end
+  local t = f:read("*a")
+  f:close()
+  return t == TOKEN
+end
 local clip = clipboard() -- what was there before the mode started is not a copy
 if clip then
   rex.every(0.5, function()
-    if busy then return end
+    if busy or not owns_clipboard() then return end
     local now = clipboard()
     if not now or now == clip then return end
     clip = now
@@ -211,19 +224,22 @@ function M.setup(opts)
     description = "While on, every mouse selection asks for a note and pastes it into that pane.",
     category = "Annotate",
     run = function(ctx)
-      if exists(FLAG) then
-        os.remove(FLAG) -- the watcher notices within 0.5s and exits
+      local flag = flag_for(ctx.session_id)
+      if exists(flag) then
+        os.remove(flag) -- the watcher notices within 0.5s and exits
         set_badge(ctx.session_id, false)
         return { mode = "off" }
       end
       rex.exec({ "mkdir", "-p", DIR })
       local token = tostring(os.time()) .. "-" .. tostring(math.random(1e9))
-      local f = assert(io.open(FLAG, "w"))
-      f:write(token)
-      f:close()
+      for _, path in ipairs({ flag, CLIP_OWNER }) do
+        local f = assert(io.open(path, "w"))
+        f:write(token)
+        f:close()
+      end
       set_badge(ctx.session_id, true)
       local bin = rex_bin(opts.rex)
-      local watcher = WATCHER:format(FLAG, token, ctx.session_id, bin, PBPASTE[1], PBPASTE[2], PBPASTE[3])
+      local watcher = WATCHER:format(flag, token, ctx.session_id, bin, CLIP_OWNER, PBPASTE[1], PBPASTE[2], PBPASTE[3])
       assert(rex.exec.start({ bin, "do", "--all", "-e", watcher }, { detach = true }))
       return { mode = "on" }
     end,
