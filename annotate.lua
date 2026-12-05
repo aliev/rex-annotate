@@ -16,6 +16,10 @@ M.defaults = {
   keys = {
     mode = "cmd+shift+a", -- toggle annotate mode
   },
+  -- "type": write into the pane as if typed, so Claude Code shows the text
+  --   itself instead of a "[Pasted text #1 +4 lines]" chip you can't edit.
+  -- "paste": one bracketed paste; safer for shells, collapsed by Claude Code.
+  input = "type",
 }
 
 local DIR = os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") .. "/.local/state")
@@ -140,6 +144,7 @@ local function preview(s) s = s:gsub("%s+", " ") return #s > 80 and s:sub(1, 79)
 
 function M.setup(opts)
   opts = opts or {}
+  local input = opts.input or M.defaults.input
   local keys = {}
   for name, key in pairs(M.defaults.keys) do
     keys[name] = key
@@ -175,17 +180,27 @@ function M.setup(opts)
       end
       local note = args.note or ask(quote)
       if note == nil then return end
-      -- Paste (not type) into the pane the text came from: the agent gets it
-      -- in its input box, nothing is sent until you press Enter yourself.
+      -- Into the pane the text came from: the agent gets it in its input
+      -- box, nothing is sent until you press Enter yourself.
       -- Run by the watcher, this action has no session of its own (no
-      -- REX_BLOCK), and block.event needs one: attach to the pane's session.
+      -- REX_BLOCK), and block calls need one: attach to the pane's session.
       local sid = args.session_id or ctx.session_id
+      local bid = args.block_id or ctx.block_id
       rex.call("session.attach", { session_id = sid })
-      local _, err = rex.call("block.event", {
-        session_id = sid,
-        block_id = args.block_id or ctx.block_id,
-        event = { type = "paste", payload = { text = M.format(quote, trim(note)) } },
-      })
+      local text = M.format(quote:gsub("\r\n", "\n"), trim(note))
+      local _, err
+      if input == "paste" then
+        _, err = rex.call("block.event", {
+          session_id = sid, block_id = bid,
+          event = { type = "paste", payload = { text = text } },
+        })
+      else
+        -- Typed, a newline would be Enter and send the message. ESC+CR is
+        -- Option+Enter, which Claude Code reads as "new line".
+        _, err = rex.block.call("com.superlogical.terminal", "write", {
+          session_id = sid, block_id = bid, data = (text:gsub("\n", "\27\r")),
+        })
+      end
       if err then error(err) end
     end,
   }

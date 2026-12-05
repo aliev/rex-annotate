@@ -41,8 +41,10 @@ rex config reload
 1. Press `cmd+shift+a`. The session label gets a `✎ ANNOTATE ·` prefix while the mode is on.
 2. Select text in a pane and either let go of the mouse (with **Copy on Selection** on, in Rex Settings → Terminal → Selection) or press `cmd+c`.
 3. A note field opens in the command palette. Type the note and press Enter. `Esc` or an empty note cancels.
-4. The quote and the note are pasted into that pane's input.
+4. The quote and the note are typed into that pane's input, where you can still edit them.
 5. Press `cmd+shift+a` again to turn the mode off.
+
+The text is typed, not pasted, so Claude Code shows it in full instead of collapsing it into a `[Pasted text #1 +4 lines]` chip, and you can review and edit every annotation before sending. Newlines are typed as Option+Enter (`ESC` `CR`), which Claude Code treats as a new line rather than send.
 
 Multi-line selections get `> ` on every line. The quote is pasted exactly as the terminal rendered it, indentation included.
 
@@ -53,6 +55,7 @@ Multi-line selections get `> ` on every line. The quote is pasted exactly as the
 ```lua
 require("annotate").setup{
   keys = { mode = "alt+cmd+a" }, -- false leaves it unbound
+  input = "type", -- or "paste": one bracketed paste, safer outside agents
   rex = nil, -- path to the rex binary, if it isn't found on its own
 }
 ```
@@ -75,6 +78,7 @@ The same text arriving both ways within a few seconds opens the prompt once.
 - The prompt opens in the command palette, not next to the selection.
 - Annotated text isn't highlighted in the terminal. Rex has no API for that.
 - Copying the same text twice within 3 seconds opens the prompt once.
+- Typed input is meant for agent prompts. In a shell, Option+Enter may run the line instead of adding one: use `input = "paste"` there.
 
 ## License
 
