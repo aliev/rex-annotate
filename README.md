@@ -1,10 +1,8 @@
-# rex-annotate
+# rex-annotate (inline)
 
-[![Demo: annotating a Claude Code reply in Rex](https://cap.so/api/video/og?videoId=ypt4jsdpmk0m7t9&)](https://cap.so/s/ypt4jsdpmk0m7t9)
+Annotate terminal output in [Rex](https://www.superlogical.com/rex) and drop each note straight into your coding agent's input.
 
-Annotate terminal output in [Rex](https://www.superlogical.com/rex), then hand all your notes to a coding agent at once.
-
-Agents ask several things at once and bury decisions in long replies. With rex-annotate you answer each one in place: select the sentence, pick **yes** / **no** / **explain this to me**, or type your own note. Then send every answer back in a single paste.
+A fork of [alecharmon/rex-annotate](https://github.com/alecharmon/rex-annotate) without the side pane and without the pending list. Each annotation is pasted into the pane you selected it from, right away, so the agent's prompt fills up as you read.
 
 Say your agent replies:
 
@@ -14,100 +12,70 @@ Say your agent replies:
   2. Mock the auth server in the test.
   3. Increase the timeout from 5s to 30s.
   I'd go with option 2. I also bumped axios to 1.8.0 while I was in there.
-  Should I update the other 12 tests that use the same pattern?
 ```
 
-You select four sentences and answer each one. `cmd+shift+enter` pastes this into the agent's prompt:
+Turn on annotate mode, select a sentence, type a note, press Enter. Repeat. The agent's input now holds:
 
 ```
-Annotations on the output above:
+> Mock the auth server in the test.
+yes
 
-1. > Mock the auth server in the test.
-   yes
+> I also bumped axios to 1.8.0 while I was in there.
+no — revert that, keep this change to the test fix
 
-2. > I also bumped axios to 1.8.0 while I was in there.
-   no — revert that, keep this change to the test fix
-
-3. > Increase the timeout from 5s to 30s.
-   explain this to me
-
-4. > Should I update the other 12 tests that use the same pattern?
-   yes, but in a separate PR
 ```
+
+Nothing is sent. Edit it if you like, then press Enter yourself.
 
 ## Install
 
 ```sh
-curl -o ~/.config/rex/annotate.lua https://raw.githubusercontent.com/alecharmon/rex-annotate/main/annotate.lua
+mkdir -p ~/.config/rex
+curl -o ~/.config/rex/annotate.lua https://raw.githubusercontent.com/aliev/rex-annotate/main/annotate.lua
 echo 'require("annotate").setup()' >> ~/.config/rex/init.lua
 rex config reload
 ```
 
 ## Use
 
-| Key | Action |
-| --- | --- |
-| `cmd+shift+m` | Toggle annotate mode |
-| `cmd+shift+a` | Annotate the copied text |
-| `cmd+shift+enter` | Paste all annotations into the focused pane |
-| `cmd+shift+c` | Copy all annotations to the clipboard |
-| `cmd+shift+r` | Review the list, untick any to drop |
+1. Press `cmd+shift+a`. The session label gets a `✎ ANNOTATE ·` prefix while the mode is on.
+2. Select text in a pane and either let go of the mouse (with **Copy on Selection** on, in Rex Settings → Terminal → Selection) or press `cmd+c`.
+3. A note field opens in the command palette. Type the note and press Enter. `Esc` or an empty note cancels.
+4. The quote and the note are pasted into that pane's input.
+5. Press `cmd+shift+a` again to turn the mode off.
 
-**Annotate mode:** press `cmd+shift+m`. An **ANNOTATE MODE** pane opens beside the current one and lists your annotations as you add them. Select text in any pane, and the prompt opens as soon as you let go. While the prompt is open, the pane shows the full selection. Press **Enter** or **Ctrl-C** in the pane, or `cmd+shift+m` again, to copy every annotation to the clipboard and close it.
+Multi-line selections get `> ` on every line. The quote is pasted exactly as the terminal rendered it, indentation included.
 
-**Without the mode:** copy some text with `cmd+c`, then press `cmd+shift+a`.
-
-When you're done, press `cmd+shift+enter` in the agent's pane. The text is pasted but not sent, so you can edit it first. Pasting or copying empties the list.
-
-Every action is also in the command palette, under **Annotate**.
-
-Annotate mode works in panes on remote Rex servers too. Selections inside programs that handle the mouse themselves, such as Claude Code or vim, are picked up through their clipboard copy.
+**Annotate: Add Note to Copied Text** in the command palette annotates whatever is on the clipboard, without the mode.
 
 ## Configure
 
-Every key and every canned response can be changed. Set a key to `false` to leave it unbound. For example, to answer code reviews faster and drop the copy key:
-
 ```lua
 require("annotate").setup{
-  keys = { mode = "alt+cmd+a", copy = false },
-  verdicts = { "looks good", "change this", "explain this to me", "out of scope", "add a test" },
-}
-```
-
-The defaults:
-
-```lua
-require("annotate").setup{
-  keys = {
-    mode = "cmd+shift+m",
-    add = "cmd+shift+a",
-    paste = "cmd+shift+enter",
-    copy = "cmd+shift+c",
-    review = "cmd+shift+r",
-  },
-  verdicts = { "yes", "no", "explain this to me", "not sure" },
+  keys = { mode = "alt+cmd+a" }, -- false leaves it unbound
   rex = nil, -- path to the rex binary, if it isn't found on its own
 }
 ```
 
-Pending annotations are kept in `$XDG_STATE_HOME/rex-annotate.json` (default `~/.local/state`), so they survive `rex config reload`. Agents can read that file too.
-
-Scripts can add annotations without the prompt:
-
-```sh
-rex do annotate_add quote="tests passed" note="yes"
-```
-
 ## How it works
 
-Config actions can't hear Rex events, so annotate mode starts a small `rex do` watcher on the machine running your config. The watcher connects to the server that holds the focused pane and listens for selections there. The side pane is display-only: a raw `cat` the watcher draws into, so it runs on any host. When the pane exits, the watcher copies the list and stops.
+Config actions can't hear Rex events, so annotate mode starts a small `rex do` watcher in the background. It ends when the mode is turned off: the mode is on while `$XDG_STATE_HOME/rex-annotate.on` (default `~/.local/state`) holds the watcher's token.
+
+A selection reaches the watcher in one of two ways:
+
+- **Events.** Copy on Selection sends `selection_copied`; programs that copy with OSC 52 send `clipboard_written`. Both name the pane.
+- **The clipboard.** `cmd+c` in the Rex app never reaches the server, so the watcher polls `pbpaste` every half second and uses the focused pane. It only reacts while Rex is the frontmost app, so copies in a browser or editor are ignored.
+
+The same text arriving both ways within a few seconds opens the prompt once.
 
 ## Limits
 
-- The prompt opens in the command palette, not next to the selection. Rex can't place prompts anywhere else.
+- macOS only: the clipboard path uses `pbpaste` and `lsappinfo`.
+- Panes on remote Rex servers aren't supported.
+- The prompt opens in the command palette, not next to the selection.
 - Annotated text isn't highlighted in the terminal. Rex has no API for that.
-- `cmd+shift+a` reads the clipboard with `pbpaste`, `wl-paste` or `xclip` on the machine running the Rex server.
+- Copying the same text twice within 3 seconds opens the prompt once.
 
 ## License
 
-MIT
+MIT, as the original.

@@ -1,143 +1,125 @@
--- rex-annotate: annotate terminal output, then hand the notes to an agent.
+-- rex-annotate (inline fork): annotate terminal output without a side pane.
 --
---   require("annotate").setup()            -- defaults below
---   require("annotate").setup{
---     keys = { add = "alt+a", copy = false },  -- false leaves a key unbound
---     verdicts = { "yes", "no", "why?" },
---   }
+--   require("annotate").setup()
 --
--- Select text, copy it (Cmd+C, or turn on Copy on Selection), press the add
--- key, then answer yes / no or type a note. Repeat. The paste key sends every
--- pending annotation into the focused pane as one paste; the copy key puts
--- them on the clipboard. Either one clears the list.
+-- Toggle annotate mode, select text in a pane, answer in the palette prompt.
+-- The annotation is pasted straight into that pane's input (not sent):
+--
+--   > selected text
+--   your note
+--
+-- The next annotation lands below it, after a blank line.
 
 local M = {}
 
 M.defaults = {
   keys = {
-    mode = "cmd+shift+m",       -- toggle annotate mode
-    add = "cmd+shift+a",        -- annotate the copied text
-    paste = "cmd+shift+enter",  -- paste all annotations into the focused pane
-    copy = "cmd+shift+c",       -- copy all annotations to the clipboard
-    review = "cmd+shift+r",     -- review / drop annotations
+    mode = "cmd+shift+a", -- toggle annotate mode
   },
-  verdicts = { "yes", "no", "explain this to me", "not sure" },
 }
 
--- ponytail: a JSON file, not Lua state, so notes survive `rex config reload`.
 local DIR = os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") .. "/.local/state")
-local STATE = DIR .. "/rex-annotate.json"
+-- Annotate mode is "on" while this file exists. The watcher polls it and
+-- exits once it's gone, so there's no pane or PID to track.
+local FLAG = DIR .. "/rex-annotate.on"
 
-local function load()
-  local f = io.open(STATE)
-  if not f then return {} end
-  local items = rex.json.decode(f:read("*a")) or {}
-  f:close()
-  return items
-end
-
-local function save(items)
-  rex.exec({ "mkdir", "-p", DIR })
-  local f = assert(io.open(STATE, "w"))
-  -- encode turns an empty table into {}, keep it an array
-  f:write(#items == 0 and "[]" or rex.json.encode(items))
-  f:close()
-end
-
--- ponytail: clipboard runs where the Rex server runs, so this is local-server
--- only. A remote server would need the selection_copied event instead.
-local READERS = { { "pbpaste" }, { "wl-paste", "-n" }, { "xclip", "-o", "-selection", "clipboard" } }
-local WRITERS = { { "pbcopy" }, { "wl-copy" }, { "xclip", "-selection", "clipboard" } }
-
-local function first_ok(cmds, opts)
-  for _, argv in ipairs(cmds) do
-    local r = rex.exec(argv, opts)
-    if r and r.ok then return r end
-  end
-end
+-- pbpaste turns non-ASCII into "?" without a UTF-8 locale, and the server
+-- (which runs this) starts with none.
+local PBPASTE = { "/usr/bin/env", "LANG=en_US.UTF-8", "pbpaste" }
 
 local function trim(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
 
--- Annotate mode: config actions can't hear events, so a `rex do` watcher runs
--- on this machine (where the actions and the list live), connected to the
--- server that holds the pane, local or remote. The side pane is a dumb display:
--- a raw `cat` the watcher writes into, so it runs on any host. Ctrl-C ends the
--- cat; the watcher sees it exit, copies the list, and stops.
-local LABEL = "annotate"
--- Enter is the interrupt key and Ctrl-C the quit key: either ends cat.
--- Output keeps \n -> \r\n, so the watcher never sends a bare \r (= Enter).
-local DISPLAY = { "/bin/sh", "-c", "stty raw -echo isig opost onlcr intr '^M' quit '^C'; exec cat" }
+local function exists(path)
+  local f = io.open(path)
+  if f then f:close() return true end
+  return false
+end
+
+-- Annotate mode has no pane, so the session label shows it instead.
+local BADGE = "✎ ANNOTATE · "
+local function set_badge(session_id, on)
+  local r = rex.call("session.view", { session_id = session_id })
+  local label = (r and r.label) or ""
+  if label:sub(1, #BADGE) == BADGE then label = label:sub(#BADGE + 1) end
+  if on then label = BADGE .. label end
+  rex.call("session.set_label", { session_id = session_id, label = label })
+end
+
+-- Background watcher: listens for selections in the session and hands each
+-- one, with the pane it came from, to annotate_add.
 local WATCHER = [==[
--- started by the server there's no REX_BLOCK, so block calls name the session
-local STATE, HINT, PANEL, SESSION, REX = %q, %q, %q, %q, %q
+local FLAG, TOKEN, SESSION, REX, PBPASTE = %q, %q, %q, %q, { %q, %q, %q }
 local T = "com.superlogical.terminal"
-local last, current, shown
-local function show(s)
-  -- written as input: a \r would be Enter, which closes the pane
-  return rex.block.call(T, "write", { session_id = SESSION, block_id = PANEL, data = (s:gsub("\r", "")) })
-end
-local function finish()
-  rex.exec({ REX, "do", "annotate_copy" })
-  rex.stop(0)
-end
-local function render(force)
-  local f = io.open(STATE)
-  local raw = f and f:read("*a") or "[]"
-  if f then f:close() end
-  if raw == last and not force then return end
-  last = raw
-  local items = rex.json.decode(raw) or {}
-  local out = { "\27[2J\27[H\27[1;30;43m ● ANNOTATE MODE \27[0m\n",
-    "\27[2mselect text anywhere to annotate\n" .. HINT .. "\27[0m\n\n",
-    #items .. " pending\n\n" }
-  if current then -- the selection the prompt is asking about, in full
-    out[#out + 1] = "\27[1;33mnow annotating:\27[0m\n> " .. current:gsub("\n", "\n> ") .. "\n\n"
-  end
-  for i, it in ipairs(items) do
-    local quote = it.quote:gsub("\n", "\n   > ")
-    out[#out + 1] = ("%%d. \27[2m> %%s\27[0m\n   \27[1m%%s\27[0m\n\n"):format(i, quote, it.note)
-  end
-  local ok, err = show(table.concat(out))
-  if not ok then
-    if not shown then error("annotate: can't draw the pane: " .. tostring(err)) end
-    finish() -- the pane is gone
-  end
-  shown = true
+-- alive only while the flag holds our token: a quick off/on replaces it,
+-- so an older watcher exits instead of doubling every prompt
+local function alive()
+  local f = io.open(FLAG)
+  if not f then return false end
+  local t = f:read("*a")
+  f:close()
+  return t == TOKEN
 end
 rex.session.attach{ session_id = SESSION }
-rex.sleep(0.5) -- let the display set its terminal to raw first
-render(true)
-rex.every(0.5, render) -- ponytail: poll the file; paste/copy/review change it too
-rex.on("terminal.child_exited", function(ctx)
-  if ctx.block_id == PANEL then finish() end
-end)
--- Rex's own mouse selection sends selection_copied. TUIs that handle the
--- mouse themselves (Claude Code, vim, …) copy with OSC 52: clipboard_written.
-local prev, prev_at = nil, 0
+rex.every(0.5, function() if not alive() then rex.stop(0) end end)
+-- Two ways a selection reaches us, and one copy can arrive by both:
+--   * events: Copy on Selection (selection_copied) and OSC 52 from TUIs
+--     (clipboard_written) — they name the pane;
+--   * the clipboard itself: Cmd+C in the app never reaches the server, so we
+--     poll pbpaste and use the focused pane.
+-- `prev`/`done_at` drop the second arrival of the same text.
+local prev, done_at, busy = nil, 0, false
+local function handle(text, session_id, block_id)
+  if busy or not alive() then return end
+  if not (text and text:match("%%S")) then return end
+  if text == prev and os.time() - done_at <= 3 then return end
+  prev, busy = text, true -- one prompt at a time
+  rex.exec({ REX, "do", "annotate_add", "quote=" .. text,
+    "session_id=" .. session_id, "block_id=" .. block_id })
+  done_at, busy = os.time(), false
+end
+
 local function on_copy(method)
   return function(ctx, ev)
-    if ctx.block_id == PANEL then return end
     local text = ev.text
     if not text and ev.id then -- large copies come in two steps
       local r = rex.block.call(T, method, { session_id = ctx.session_id, block_id = ctx.block_id, id = ev.id, max_bytes = 983040 })
       text = r and r.data
     end
-    if not (text and text:match("%%S")) then return end
-    -- some programs copy the same text twice in a row
-    if text == prev and os.time() - prev_at <= 1 then return end
-    prev, prev_at = text, os.time()
-    current = text
-    render(true)
-    rex.exec({ REX, "do", "annotate_add", "quote=" .. text }) -- runs on this machine
-    current = nil
-    render(true)
+    handle(text, ctx.session_id, ctx.block_id)
   end
 end
 rex.on("terminal.selection_copied", on_copy("blob_read"))
 rex.on("terminal.clipboard_written", on_copy("clipboard_read"))
+
+local function clipboard()
+  local r = rex.exec(PBPASTE)
+  return r and r.ok and r.stdout or nil
+end
+-- copies made in other apps (browser, editor) must not open the prompt
+local function rex_in_front()
+  local r = rex.exec({ "/bin/sh", "-c", "lsappinfo info -only name \"$(lsappinfo front)\"" })
+  return r and r.ok and r.stdout:find('"Rex"', 1, true) ~= nil
+end
+local function focused_block()
+  local v = rex.call("session.view", { session_id = SESSION })
+  for _, w in ipairs(v and v.windows or {}) do
+    if w.window_id == v.active_window_id then return w.focused_block_id end
+  end
+end
+local clip = clipboard() -- what was there before the mode started is not a copy
+if clip then
+  rex.every(0.5, function()
+    if busy then return end
+    local now = clipboard()
+    if not now or now == clip then return end
+    clip = now
+    if not rex_in_front() then return end
+    local block = focused_block()
+    if block then handle(now, SESSION, block) end
+  end)
+end
 ]==]
 
--- The server's PATH is minimal on macOS, so also try the app's own copy.
 local function rex_bin(override)
   for _, bin in ipairs({ override or "rex",
     os.getenv("HOME") .. "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex" }) do
@@ -147,25 +129,14 @@ local function rex_bin(override)
   error("annotate: can't find the rex binary, set setup{ rex = \"/path/to/rex\" }")
 end
 
-local function find_panel()
-  local r = rex.session.list_blocks{}
-  for _, b in ipairs(r and r.blocks or {}) do
-    if b.label == LABEL then return b.block_id end
-  end
+-- One annotation: every quote line gets "> ", the note follows, and a blank
+-- line after it so the next annotation starts its own block.
+function M.format(quote, note)
+  return "> " .. quote:gsub("\n", "\n> ") .. "\n" .. note .. "\n\n"
 end
 
--- One annotation per block: the quoted text, then the verdict.
-function M.format(items)
-  local out = {}
-  for i, it in ipairs(items) do
-    out[#out + 1] = ("%d. > %s\n   %s"):format(i, it.quote:gsub("\n", "\n   > "), it.note)
-  end
-  return "Annotations on the output above:\n\n" .. table.concat(out, "\n\n") .. "\n"
-end
-
--- palette rows are one line: fold whitespace, let the palette clip
-local function short(s) return (s:gsub("%s+", " ")) end
-local function preview(s) s = short(s) return #s > 40 and s:sub(1, 39) .. "…" or s end
+-- Palette rows are one line: fold whitespace and clip.
+local function preview(s) s = s:gsub("%s+", " ") return #s > 80 and s:sub(1, 79) .. "…" or s end
 
 function M.setup(opts)
   opts = opts or {}
@@ -174,142 +145,72 @@ function M.setup(opts)
     keys[name] = key
     if opts.keys and opts.keys[name] ~= nil then keys[name] = opts.keys[name] end
   end
-  local verdicts = opts.verdicts or M.defaults.verdicts
-  -- Ask for a note on one quote. nil means the person cancelled.
-  local function ask(quote)
-    local picked = rex.ui.pick{
-      -- the title sits in the field, so keep it short; the quote is in
-      -- the placeholder (gone once you type) and in full in the pane
-      title = "Annotate",
-      placeholder = "“" .. preview(quote) .. "” — pick or type a note",
-      items = verdicts,
-      allow_other = true,
-    }
-    if picked == nil then return nil end
-    return type(picked) == "table" and picked.text or picked
-  end
 
-  local function add(quote, note)
-    local items = load()
-    items[#items + 1] = { quote = quote, note = note }
-    save(items)
-    return #items
+  -- A plain text field: the note goes under the quote as typed.
+  local function ask(quote)
+    local typed = rex.ui.input{
+      title = "Annotate",
+      placeholder = "“" .. preview(quote) .. "” — your note",
+    }
+    if type(typed) == "table" then typed = typed.text end
+    if typed == nil or trim(typed) == "" then return nil end
+    return typed
   end
 
   rex.action{
     name = "annotate_add",
     title = "Annotate: Add Note to Copied Text",
     category = "Annotate",
-    args = { quote = "string?", note = "string?" },
+    args = { quote = "string?", note = "string?", session_id = "string?", block_id = "string?" },
     run = function(ctx, args)
       local quote = args.quote
       if not quote then
-        local r = first_ok(READERS)
-        quote = r and r.stdout or ""
+        local r = rex.exec(PBPASTE)
+        quote = r and r.ok and r.stdout or ""
       end
       quote = trim(quote)
       if quote == "" then
-        rex.log("warn", "annotate: clipboard is empty, copy a selection first")
+        rex.log("warn", "annotate: nothing selected or copied")
         return
       end
-
       local note = args.note or ask(quote)
       if note == nil then return end
-      return { count = add(quote, note) }
-    end,
-  }
-
-  rex.action{
-    name = "annotate_paste",
-    title = "Annotate: Paste Notes into Pane",
-    category = "Annotate",
-    run = function(ctx)
-      local items = load()
-      if #items == 0 then return end
+      -- Paste (not type) into the pane the text came from: the agent gets it
+      -- in its input box, nothing is sent until you press Enter yourself.
+      -- Run by the watcher, this action has no session of its own (no
+      -- REX_BLOCK), and block.event needs one: attach to the pane's session.
+      local sid = args.session_id or ctx.session_id
+      rex.call("session.attach", { session_id = sid })
       local _, err = rex.call("block.event", {
-        session_id = ctx.session_id,
-        block_id = ctx.block_id,
-        event = { type = "paste", payload = { text = M.format(items) } },
+        session_id = sid,
+        block_id = args.block_id or ctx.block_id,
+        event = { type = "paste", payload = { text = M.format(quote, trim(note)) } },
       })
       if err then error(err) end
-      save({})
-      return { count = #items }
-    end,
-  }
-
-  rex.action{
-    name = "annotate_copy",
-    title = "Annotate: Copy Notes",
-    category = "Annotate",
-    run = function()
-      local items = load()
-      if #items == 0 then return end
-      if not first_ok(WRITERS, { stdin = M.format(items) }) then
-        error("annotate: no clipboard tool found")
-      end
-      save({})
-      return { count = #items }
-    end,
-  }
-
-  rex.action{
-    name = "annotate_review",
-    title = "Annotate: Review / Remove Notes",
-    category = "Annotate",
-    run = function()
-      local items = load()
-      if #items == 0 then return end
-      local list = {}
-      for i, it in ipairs(items) do
-        list[i] = { id = tostring(i), title = short(it.note), subtitle = short(it.quote), selected = true }
-      end
-      local keep = rex.ui.pick{ title = "Keep these annotations", items = list, multiple = true, confirm = "Keep" }
-      if keep == nil then return end
-      local kept = {}
-      for _, id in ipairs(keep) do kept[#kept + 1] = items[tonumber(id)] end
-      save(kept)
-      return { count = #kept }
     end,
   }
 
   rex.action{
     name = "annotate_mode",
     title = "Annotate: Toggle Annotate Mode",
-    description = "While on, every mouse selection asks for a note.",
+    description = "While on, every mouse selection asks for a note and pastes it into that pane.",
     category = "Annotate",
     run = function(ctx)
-      local panel = find_panel()
-      if panel then
-        -- Ctrl-C ends the script, and the pane closes with it.
-        rex.block.call("com.superlogical.terminal", "write", { block_id = panel, data = "\3" })
+      if exists(FLAG) then
+        os.remove(FLAG) -- the watcher notices within 0.5s and exits
+        set_badge(ctx.session_id, false)
         return { mode = "off" }
       end
-      local hint = {}
-      for _, k in ipairs({ { "paste", "paste" }, { "review", "review" }, { "mode", "stop" } }) do
-        if keys[k[1]] then hint[#hint + 1] = keys[k[1]] .. " " .. k[2] end
-      end
-      hint[#hint + 1] = "enter copy & stop"
-      hint = table.concat(hint, " · ")
-      local split, err = rex.session.new_split{
-        anchor_id = ctx.block_id,
-        direction = "horizontal",
-        side = "after",
-        ratio = 0.72,
-        layout = { block = {
-          flavor = "com.superlogical.terminal.shell",
-          label = LABEL,
-          options = { shell = "none", command = DISPLAY },
-        } },
-      }
-      if err then error(err) end
+      rex.exec({ "mkdir", "-p", DIR })
+      local token = tostring(os.time()) .. "-" .. tostring(math.random(1e9))
+      local f = assert(io.open(FLAG, "w"))
+      f:write(token)
+      f:close()
+      set_badge(ctx.session_id, true)
       local bin = rex_bin(opts.rex)
-      local argv = { bin }
-      if ctx.server then argv[#argv + 1] = "-S"; argv[#argv + 1] = ctx.server end
-      for _, a in ipairs({ "do", "--all", "-e", WATCHER:format(STATE, hint, split.block_ids[1], ctx.session_id, bin) }) do
-        argv[#argv + 1] = a
-      end
-      assert(rex.exec.start(argv, { detach = true }))
-      return { mode = "on", server = ctx.server }
+      local watcher = WATCHER:format(FLAG, token, ctx.session_id, bin, PBPASTE[1], PBPASTE[2], PBPASTE[3])
+      assert(rex.exec.start({ bin, "do", "--all", "-e", watcher }, { detach = true }))
+      return { mode = "on" }
     end,
   }
 
